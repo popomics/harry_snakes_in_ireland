@@ -1,0 +1,481 @@
+library(pastclim)
+library(terra)
+library(sf)
+library(tidysdm)
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(recipes)
+library(workflowsets)
+library(spatialsample)
+
+set.seed(1234567)
+
+gbif_file <- "0005033-261203113834103.csv"
+climate_path <- "/home/people/hrd23lzq/pastclim_data/worldclim_2.1"
+
+study_extent <- terra::ext(-12, 80, 25, 70)
+
+eur_proj4 <- "+proj=aea +lon_0=18.6328125 +lat_1=41.4455 +lat_2=63.1082001 +lat_0=52.27685 +datum=WGS84 +units=m +no_defs"
+
+thinning_distance <- 10
+background_ratio <- 3
+cv_folds <- 5
+correlation_cutoff <- 0.7
+
+Coronella <- read.delim(
+  gbif_file,
+  header = TRUE,
+  quote = "",
+  fill = TRUE,
+  stringsAsFactors = FALSE)
+
+Coronella <- Coronella %>%
+  filter(
+    occurrenceStatus == "DETECTED",
+    !is.na(decimalLatitude),
+    !is.na(decimalLongitude))
+
+Coronella <- Coronella %>%
+  filter(
+    decimalLongitude >= -12,
+    decimalLongitude <= 80,
+    decimalLatitude >= 25,
+    decimalLatitude <= 70)
+
+valid_names <- c(
+  "Coronella austriaca Laurenti, 1768",
+  "Coronella austriaca austriaca (Laurenti, 1768)",
+  "Coronella austriaca acutirostris Malkmus, 1995",
+  "Coronella austriaca fitzingeri (Bonaparte, 1840)",
+  "Coluber coronella Bonnaterre, 1790",
+  "Coluber levis Lacépède, 1789",
+  "Coronella laevis (Lacépède) Boie, 1827",
+  "Natrix coronilla Schrank, 1798")
+
+Coronella <- Coronella %>%
+  filter(scientificName %in% valid_names) %>%
+  distinct(decimalLongitude, decimalLatitude, .keep_all = TRUE)
+
+dim(Coronella)
+table(Coronella$scientificName)
+
+bio_files <- list.files(
+  climate_path,
+  pattern = "^wc2\\.1_10m_bio_[0-9]+\\.tif$",
+  full.names = TRUE)
+
+bio_numbers <- as.integer(
+  sub(".*bio_([0-9]+)\\.tif$", "\\1", bio_files))
+
+bio_files <- bio_files[order(bio_numbers)]
+bio_numbers <- bio_numbers[order(bio_numbers)]
+
+stopifnot(length(bio_files) == 19)
+
+climate_all <- terra::rast(bio_files)
+names(climate_all) <- paste0("bio", bio_numbers)
+climate_all <- terra::crop(climate_all, study_extent)
+
+bio_vars <- names(climate_all)
+
+dim(climate_all)
+names(climate_all)
+
+land_mask <- !is.na(climate_all[[1]])
+
+land_mask <- terra::project(
+  land_mask,
+  y = eur_proj4,
+  method = "near")
+
+land_mask <- terra::ifel(land_mask == 0, NA, 1)
+
+Coronella_sf <- sf::st_as_sf(
+  Coronella,
+  coords = c("decimalLongitude", "decimalLatitude"),
+  crs = 4326,
+  remove = FALSE)
+
+Coronella_sf <- sf::st_transform(Coronella_sf, eur_proj4)
+
+land_values <- terra::extract(
+  land_mask,
+  terra::vect(Coronella_sf))[, 2]
+
+Coronella_sf <- Coronella_sf[
+  !is.na(land_values) & land_values == 1, ]
+
+set.seed(1234567)
+
+Coronella_cell <- tidysdm::thin_by_cell(
+  Coronella_sf,
+  raster = land_mask)
+
+set.seed(1234567)
+
+Coronella_thin <- tidysdm::thin_by_dist(
+  Coronella_cell,
+  dist_min = tidysdm::km2m(thinning_distance))
+
+nrow(Coronella_sf)
+nrow(Coronella_cell)
+nrow(Coronella_thin)
+
+terra::plot(
+  land_mask,
+  col = c("grey90", "grey60"),
+  legend = FALSE,
+  main = "Coronella austriaca occurrence records")
+
+plot(
+  sf::st_geometry(Coronella_thin),
+  add = TRUE,
+  pch = 16,
+  col = "darkred",
+  cex = 0.5)
+
+Coronella_thin <- Coronella_thin %>%
+  dplyr::select(geometry)
+
+set.seed(1234567)
+
+Coronella_background <- tidysdm::sample_background(
+  data = Coronella_thin,
+  raster = land_mask,
+  n = background_ratio * nrow(Coronella_thin),
+  method = "random",
+  class_label = "background",
+  return_pres = TRUE)
+
+table(Coronella_background$class)
+
+Coronella_background_vect <- terra::project(
+  terra::vect(Coronella_background),
+  terra::crs(climate_all))
+
+Coronella_climate <- terra::extract(
+  climate_all,
+  Coronella_background_vect,
+  ID = FALSE)
+
+complete_cases <- stats::complete.cases(Coronella_climate)
+
+Coronella_background <- Coronella_background[complete_cases, ]
+Coronella_climate <- Coronella_climate[complete_cases, ]
+
+Coronella_model_data <- dplyr::bind_cols(
+  Coronella_background,
+  Coronella_climate)
+
+dim(Coronella_model_data)
+table(Coronella_model_data$class)
+
+colSums(is.na(sf::st_drop_geometry(Coronella_model_data)))
+
+Coronella_dist <- tidysdm::dist_pres_vs_bg(
+  Coronella_model_data,
+  class)
+
+Coronella_dist
+
+Coronella_stat_vars <- names(
+  Coronella_dist[Coronella_dist >= 0.20])
+
+Coronella_stat_vars
+
+# Santos et al. (2009), smooth snake
+
+Coronella_literature_vars <- c(
+  "bio1",
+  "bio4",
+  "bio5",
+  "bio6",
+  "bio13",
+  "bio14",
+  "bio15")
+
+Coronella_candidate_vars <- unique(
+  c(Coronella_stat_vars, Coronella_literature_vars))
+
+Coronella_candidate_vars
+
+stopifnot(all(Coronella_candidate_vars %in% names(climate_all)))
+
+# BIO6 was removed because it was highly correlated with BIO4
+# in the expanded study area (r = -0.767).
+
+Coronella_selected_vars <- c(
+  "bio5",
+  "bio4",
+  "bio13",
+  "bio14",
+  "bio15")
+
+stopifnot(all(Coronella_selected_vars %in% names(Coronella_model_data)))
+
+Coronella_cor <- stats::cor(
+  sf::st_drop_geometry(Coronella_model_data) %>%
+    dplyr::select(dplyr::all_of(Coronella_selected_vars)),
+  use = "complete.obs")
+
+Coronella_high_cor <- as.data.frame(as.table(Coronella_cor)) %>%
+  mutate(
+    Var1 = as.character(Var1),
+    Var2 = as.character(Var2)) %>%
+  filter(
+    match(Var1, Coronella_selected_vars) <
+      match(Var2, Coronella_selected_vars),
+    abs(Freq) >= correlation_cutoff) %>%
+  arrange(desc(abs(Freq)))
+
+round(Coronella_cor, 3)
+Coronella_high_cor
+
+if (nrow(Coronella_high_cor) > 0) {
+  stop("Selected predictors remain correlated at or above 0.7. Review the correlation matrix before modelling.")
+}
+
+Coronella_climate_model <- climate_all[[Coronella_selected_vars]]
+
+Coronella_selected_climate <- terra::extract(
+  Coronella_climate_model,
+  Coronella_background_vect[complete_cases],
+  ID = FALSE)
+
+complete_cases_final <- stats::complete.cases(Coronella_selected_climate)
+
+Coronella_background_final <- Coronella_background[complete_cases_final, ]
+Coronella_selected_climate <- Coronella_selected_climate[complete_cases_final, ]
+
+# Retain geometry for spatial cross-validation
+
+Coronella_model_data <- Coronella_background_final %>%
+  dplyr::select(class, geometry) %>%
+  dplyr::bind_cols(Coronella_selected_climate)
+
+dim(Coronella_model_data)
+table(Coronella_model_data$class)
+
+colSums(is.na(sf::st_drop_geometry(Coronella_model_data)))
+names(Coronella_model_data)
+
+Coronella_recipe <- recipes::recipe(
+  class ~ bio5 + bio4 + bio13 + bio14 + bio15,
+  data = Coronella_model_data)
+
+Coronella_model_data %>%
+  tidysdm::check_sdm_presence(class)
+
+Coronella_models <- workflowsets::workflow_set(
+  preproc = list(default = Coronella_recipe),
+  models = list(
+    glm = tidysdm::sdm_spec_glm(),
+    rf = tidysdm::sdm_spec_rf(),
+    gbm = tidysdm::sdm_spec_boost_tree(),
+    maxent = tidysdm::sdm_spec_maxent()),
+  cross = TRUE) %>%
+  workflowsets::option_add(
+    control = tidysdm::control_ensemble_grid())
+
+set.seed(105)
+
+Coronella_cv <- spatialsample::spatial_block_cv(
+  Coronella_model_data,
+  v = cv_folds)
+
+autoplot(Coronella_cv)
+
+set.seed(1234567)
+
+Coronella_models <- Coronella_models %>%
+  workflowsets::workflow_map(
+    "tune_grid",
+    resamples = Coronella_cv,
+    grid = 3,
+    metrics = tidysdm::sdm_metric_set(),
+    verbose = TRUE)
+
+autoplot(Coronella_models)
+
+Coronella_metrics <- tune::collect_metrics(Coronella_models)
+
+Coronella_metrics %>%
+  dplyr::arrange(.metric, mean)
+
+print(Coronella_metrics, n = 30)
+
+Coronella_ensemble <- tidysdm::simple_ensemble() %>%
+  tidysdm::add_member(
+    Coronella_models,
+    metric = "boyce_cont")
+
+autoplot(Coronella_ensemble)
+
+Coronella_ensemble %>%
+  collect_metrics()
+
+climate_prediction <- terra::rast(bio_files)
+names(climate_prediction) <- bio_vars
+climate_prediction <- terra::crop(climate_prediction, study_extent)
+
+climate_prediction <- terra::project(
+  climate_prediction,
+  y = eur_proj4)
+
+climate_prediction <- climate_prediction[[Coronella_selected_vars]]
+
+Coronella_prediction <- tidysdm::predict_raster(
+  Coronella_ensemble,
+  climate_prediction)
+
+uk_extent <- terra::as.polygons(
+  terra::ext(-8, 2, 49, 60),
+  crs = "EPSG:4326")
+
+uk_extent <- terra::project(
+  uk_extent,
+  terra::crs(Coronella_prediction))
+
+terra::plot(
+  Coronella_prediction,
+  main = "Present-day climatic suitability for Coronella austriaca")
+
+terra::global(
+  Coronella_prediction,
+  fun = "range",
+  na.rm = TRUE)
+
+Coronella_ensemble <- Coronella_ensemble %>%
+  tidysdm::calib_class_thresh(
+    class_thresh = "tss_max",
+    metric_thresh = c("boyce_cont", 0.5))
+
+tidysdm::collect_class_thresh(Coronella_ensemble)
+
+Coronella_binary <- tidysdm::predict_raster(
+  Coronella_ensemble,
+  climate_prediction,
+  type = "class",
+  class_thresh = "tss_max",
+  metric_thresh = c("boyce_cont", 0.5))
+
+terra::plot(
+  Coronella_binary,
+  main = "Binary climatic suitability for Coronella austriaca")
+
+cat("Continuous prediction range:\n")
+
+terra::global(
+  Coronella_prediction,
+  "range",
+  na.rm = TRUE)
+
+cat("\nBinary prediction frequencies:\n")
+
+terra::freq(Coronella_binary)
+
+terra::plot(
+  Coronella_prediction,
+  main = "Present-day climatic suitability for Coronella austriaca")
+
+aggregation_methods <- c(
+  "mean",
+  "median",
+  "weighted_mean",
+  "weighted_median")
+
+for (method in aggregation_methods) {
+  
+  cat("\n\nAGGREGATION METHOD:", method, "\n")
+  
+  binary_prediction <- tidysdm::predict_raster(
+    Coronella_ensemble,
+    climate_prediction,
+    type = "class",
+    class_thresh = "tss_max",
+    metric_thresh = c("boyce_cont", 0.5),
+    fun = method)
+  
+  binary_uk <- terra::crop(binary_prediction, uk_extent)
+  binary_uk <- terra::mask(binary_uk, uk_extent)
+  
+  print(terra::freq(binary_uk))
+  
+  terra::plot(
+    binary_uk,
+    main = paste("Coronella austriaca -", method))
+}
+
+Coronella_binary_mean <- tidysdm::predict_raster(
+  Coronella_ensemble,
+  climate_prediction,
+  type = "class",
+  class_thresh = "tss_max",
+  metric_thresh = c("boyce_cont", 0.5),
+  fun = "mean")
+
+terra::plot(
+  Coronella_binary_mean,
+  main = "Binary climatic suitability for Coronella austriaca")
+
+terra::freq(Coronella_binary_mean)
+
+uk_binary_mean <- terra::mask(
+  terra::crop(Coronella_binary_mean, uk_extent),
+  uk_extent)
+
+uk_frequency <- terra::freq(uk_binary_mean)
+
+print(uk_frequency)
+
+uk_suitable <- sum(
+  uk_frequency$count[uk_frequency$value == "presence"],
+  na.rm = TRUE)
+
+uk_total <- sum(uk_frequency$count, na.rm = TRUE)
+
+cat(
+  "\nPercentage of UK classified as suitable:",
+  round(uk_suitable / uk_total * 100, 2),
+  "%\n")
+
+Coronella_binary_median <- tidysdm::predict_raster(
+  Coronella_ensemble,
+  climate_prediction,
+  type = "class",
+  class_thresh = "tss_max",
+  metric_thresh = c("boyce_cont", 0.5),
+  fun = "median")
+
+terra::plot(
+  Coronella_binary_median,
+  main = "Coronella austriaca - Median ensemble")
+
+terra::freq(Coronella_binary_median)
+
+uk_binary_median <- terra::mask(
+  terra::crop(Coronella_binary_median, uk_extent),
+  uk_extent)
+
+terra::freq(uk_binary_median)
+
+Coronella_binary_weighted_median <- tidysdm::predict_raster(
+  Coronella_ensemble,
+  climate_prediction,
+  type = "class",
+  class_thresh = "tss_max",
+  metric_thresh = c("boyce_cont", 0.5),
+  fun = "weighted_median")
+
+terra::plot(
+  Coronella_binary_weighted_median,
+  main = "Binary climatic suitability for Coronella austriaca")
+
+terra::freq(Coronella_binary_weighted_median)
+
+uk_binary_weighted_median <- terra::mask(
+  terra::crop(Coronella_binary_weighted_median, uk_extent),
+  uk_extent)
+
+terra::freq(uk_binary_weighted_median)
