@@ -1,0 +1,384 @@
+library(pastclim)
+library(terra)
+library(sf)
+library(tidysdm)
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(recipes)
+library(workflowsets)
+library(spatialsample)
+
+set.seed(1234567)
+
+gbif_file <- "0014523-261110092616502.csv"
+climate_path <- "/home/people/hrd23lzq/pastclim_data/worldclim_2.1"
+
+europe_extent <- terra::ext(-12, 25, 35, 65)
+
+eur_proj4 <- "+proj=aea +lon_0=18.6328125 +lat_1=41.4455 +lat_2=63.1082001 +lat_0=52.27685 +datum=WGS84 +units=m +no_defs"
+
+thinning_distance <- 10
+background_ratio <- 3
+cv_folds <- 5
+
+Natrix <- read.csv(
+  gbif_file,
+  header = TRUE,
+  sep = "\t",
+  quote = "",
+  fill = TRUE)
+
+Natrix <- Natrix[
+  Natrix$species == "Natrix helvetica" &
+    Natrix$decimalLongitude >= -12 &
+    Natrix$decimalLongitude <= 25 &
+    Natrix$decimalLatitude >= 35 &
+    Natrix$decimalLatitude <= 65, ]
+
+Natrix <- Natrix[
+  !is.na(Natrix$decimalLatitude) &
+    !is.na(Natrix$decimalLongitude), ]
+
+Natrix <- Natrix[
+  !duplicated(Natrix$gbifID), ]
+
+dim(Natrix)
+
+summary(Natrix$coordinateUncertaintyInMeters)
+
+sum(Natrix$coordinateUncertaintyInMeters > 1000, na.rm = TRUE)
+
+sum(Natrix$coordinateUncertaintyInMeters > 5000, na.rm = TRUE)
+
+bio_files <- list.files(
+  climate_path,
+  pattern = "^wc2\\.1_10m_bio_[0-9]+\\.tif$",
+  full.names = TRUE)
+
+bio_numbers <- as.integer(
+  sub(".*bio_([0-9]+)\\.tif$", "\\1", bio_files))
+
+bio_files <- bio_files[order(bio_numbers)]
+bio_numbers <- sort(bio_numbers)
+
+stopifnot(length(bio_files) == 19)
+
+climate_present <- terra::rast(bio_files)
+
+names(climate_present) <- paste0("bio", bio_numbers)
+
+climate_present <- terra::crop(climate_present, europe_extent)
+
+bio_vars <- names(climate_present)
+
+dim(climate_present)
+names(climate_present)
+
+land_mask <- !is.na(climate_present[[1]])
+
+Natrix_sf <- sf::st_as_sf(
+  Natrix,
+  coords = c("decimalLongitude", "decimalLatitude"),
+  crs = 4326)
+
+Natrix_sf <- sf::st_transform(Natrix_sf, eur_proj4)
+
+land_mask <- terra::project(
+  land_mask,
+  y = eur_proj4,
+  method = "near")
+
+land_mask <- terra::ifel(land_mask == 0, NA, 1)
+
+set.seed(1234567)
+
+Natrix_sf <- tidysdm::thin_by_cell(
+  Natrix_sf,
+  raster = land_mask)
+
+pres_data <- terra::extract(land_mask, Natrix_sf)
+
+Natrix_sf <- Natrix_sf[
+  !is.na(pres_data[[2]]), ]
+
+set.seed(1234567)
+
+Natrix_thin <- tidysdm::thin_by_dist(
+  Natrix_sf,
+  dist_min = tidysdm::km2m(thinning_distance))
+
+nrow(Natrix_thin)
+
+terra::plot(
+  land_mask,
+  col = c("grey90", "grey60"),
+  legend = FALSE,
+  main = "Natrix helvetica occurrence records")
+
+plot(
+  sf::st_geometry(Natrix_thin),
+  add = TRUE,
+  pch = 16,
+  col = "darkred",
+  cex = 0.5)
+
+Natrix_thin <- Natrix_thin %>%
+  dplyr::select(geometry)
+
+set.seed(1234567)
+
+Natrix_thin <- tidysdm::sample_background(
+  data = Natrix_thin,
+  raster = land_mask,
+  n = background_ratio * nrow(Natrix_thin),
+  method = "random",
+  class_label = "background",
+  return_pres = TRUE)
+
+table(Natrix_thin$class)
+
+Natrix_thin <- Natrix_thin %>%
+  dplyr::select(class, geometry)
+
+climate_values <- terra::extract(
+  climate_present,
+  Natrix_thin,
+  ID = FALSE)
+
+valid_records <- stats::complete.cases(climate_values)
+
+Natrix_thin <- Natrix_thin[valid_records, ]
+climate_values <- climate_values[valid_records, ]
+
+Natrix_thin <- dplyr::bind_cols(
+  Natrix_thin,
+  climate_values)
+
+names(Natrix_thin)
+table(Natrix_thin$class)
+
+Natrix_plot <- Natrix_thin %>%
+  dplyr::select(
+    class,
+    dplyr::all_of(vars_uncor)) %>%
+  tidyr::pivot_longer(
+    cols = dplyr::all_of(vars_uncor),
+    names_to = "variable",
+    values_to = "value")
+
+ggplot(
+  Natrix_plot,
+  aes(x = class, y = value, fill = class)) +
+  geom_violin(trim = FALSE, alpha = 0.7) +
+  geom_boxplot(
+    width = 0.12,
+    outlier.shape = NA,
+    alpha = 0.6) +
+  facet_wrap(~ variable, scales = "free_y") +
+  labs(
+    title = "Climate variable distributions",
+    x = "Occurrence class",
+    y = "Climate variable value") +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+bio_files <- list.files(
+  climate_path,
+  pattern = "^wc2\\.1_10m_bio_[0-9]+\\.tif$",
+  full.names = TRUE)
+
+bio_numbers <- as.integer(
+  sub(".*bio_([0-9]+)\\.tif$", "\\1", bio_files))
+
+bio_files <- bio_files[order(bio_numbers)]
+bio_numbers <- sort(bio_numbers)
+
+climate_present <- terra::rast(bio_files)
+
+names(climate_present) <- paste0("bio", bio_numbers)
+
+climate_present <- terra::crop(climate_present, europe_extent)
+
+names(climate_present)
+
+suggested_distances <- Natrix_thin %>%
+  tidysdm::dist_pres_vs_bg(class)
+
+suggested_distances
+
+suggested_vars <- names(
+  suggested_distances[suggested_distances > 0.30])
+
+suggested_vars
+
+literature_vars <- c(
+  "bio4",
+  "bio18")
+
+candidate_vars <- unique(
+  c(suggested_vars, literature_vars))
+
+candidate_vars
+
+climate_candidates <- climate_present[[candidate_vars]]
+
+vars_uncor <- tidysdm::filter_collinear(
+  climate_candidates,
+  cutoff = 0.7,
+  method = "cor_caret")
+
+vars_uncor
+
+c(
+  bio4 = "bio4" %in% vars_uncor,
+  bio18 = "bio18" %in% vars_uncor)
+
+bio18_values <- terra::extract(
+  climate_present[["bio18"]],
+  Natrix_thin,
+  ID = FALSE)
+
+Natrix_thin$bio18 <- bio18_values$bio18
+
+names(Natrix_thin)
+
+sum(is.na(Natrix_thin$bio18))
+
+Natrix_thin <- Natrix_thin %>%
+  dplyr::select(dplyr::all_of(c(vars_uncor, "class")))
+
+climate_present <- climate_present[[vars_uncor]]
+
+names(climate_present)
+
+Natrix_plot <- Natrix_thin %>%
+  dplyr::select(
+    class,
+    dplyr::all_of(vars_uncor)) %>%
+  tidyr::pivot_longer(
+    cols = dplyr::all_of(vars_uncor),
+    names_to = "variable",
+    values_to = "value")
+
+ggplot(
+  Natrix_plot,
+  aes(x = class, y = value, fill = class)) +
+  geom_violin(trim = FALSE, alpha = 0.7) +
+  geom_boxplot(
+    width = 0.12,
+    outlier.shape = NA,
+    alpha = 0.6) +
+  facet_wrap(~ variable, scales = "free_y") +
+  labs(
+    title = "Climate variable distributions",
+    x = "Occurrence class",
+    y = "Climate variable value") +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+colSums(is.na(Natrix_thin))
+
+sum(complete.cases(Natrix_thin))
+
+nrow(Natrix_thin)
+
+table(Natrix_thin$class)
+
+str(Natrix_thin)
+
+bio_vars <- vars_uncor
+
+missing_records <- !stats::complete.cases(
+  sf::st_drop_geometry(Natrix_thin[, bio_vars]))
+
+sum(missing_records)
+
+Natrix_thin <- Natrix_thin[!missing_records, ]
+
+colSums(
+  is.na(sf::st_drop_geometry(Natrix_thin[, bio_vars])))
+
+table(Natrix_thin$class)
+
+Natrix_rec <- recipes::recipe(
+  Natrix_thin,
+  formula = class ~ .)
+
+Natrix_thin %>%
+  tidysdm::check_sdm_presence(class)
+
+Natrix_models <- workflowsets::workflow_set(
+  preproc = list(default = Natrix_rec),
+  models = list(
+    glm = tidysdm::sdm_spec_glm(),
+    rf = tidysdm::sdm_spec_rf(),
+    gbm = tidysdm::sdm_spec_boost_tree(),
+    maxent = tidysdm::sdm_spec_maxent()),
+  cross = TRUE) %>%
+  workflowsets::option_add(
+    control = tidysdm::control_ensemble_grid())
+
+set.seed(105)
+
+Natrix_cv <- spatialsample::spatial_block_cv(
+  Natrix_thin,
+  v = cv_folds)
+
+autoplot(Natrix_cv)
+
+set.seed(1234567)
+
+Natrix_models <- Natrix_models %>%
+  workflow_map(
+    "tune_grid",
+    resamples = Natrix_cv,
+    grid = 3,
+    metrics = tidysdm::sdm_metric_set(),
+    verbose = TRUE)
+
+autoplot(Natrix_models)
+
+Natrix_ensemble <- tidysdm::simple_ensemble() %>%
+  tidysdm::add_member(
+    Natrix_models,
+    metric = "boyce_cont")
+
+autoplot(Natrix_ensemble)
+
+Natrix_ensemble %>%
+  collect_metrics()
+
+Natrix_prediction <- tidysdm::predict_raster(
+  Natrix_ensemble,
+  climate_present)
+
+terra::plot(
+  Natrix_prediction,
+  main = "Present-day climatic suitability for Natrix helvetica")
+
+terra::global(
+  Natrix_prediction,
+  fun = "range",
+  na.rm = TRUE)
+
+Natrix_ensemble <- Natrix_ensemble %>%
+  tidysdm::calib_class_thresh(
+    class_thresh = "tss_max",
+    metric_thresh = c("boyce_cont", 0.5))
+
+Natrix_binary <- tidysdm::predict_raster(
+  Natrix_ensemble,
+  climate_present,
+  type = "class",
+  class_thresh = "tss_max",
+  metric_thresh = c("boyce_cont", 0.5))
+
+terra::plot(
+  Natrix_binary,
+  main = "Binary climatic suitability for Natrix helvetica")
+
+terra::global(
+  Natrix_prediction,
+  "range",
+  na.rm = TRUE)
