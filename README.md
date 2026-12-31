@@ -24,17 +24,16 @@ Ensemble predictions were generated to produce continuous and binary maps of cli
 
 Present-day modelling has been completed for Natrix helvetica and Coronella austriaca. 
 
-Model predictions
-
-The following figures show the predicted present-day climatic suitability for each species.
 
 Natrix helvetica
 
 <img width="726" height="642" alt="N  helvetica continuos modern" src="https://github.com/user-attachments/assets/44d40027-ff12-4740-8a6c-25610f7e4508" />
 
+
 Coronella austriaca
 
 <img width="726" height="642" alt="C  austriaca continous modern" src="https://github.com/user-attachments/assets/8aca3ca2-34b5-45a0-9db4-b497682fca3f" />
+
 
 (3) Historical Modelling
 
